@@ -33,7 +33,9 @@ def battery_card(i):
                 {"entity": f"sensor.battery_{i}_soc", "name": "SOC"},
                 {"entity": f"sensor.battery_{i}_current", "name": "Current"},
                 {"entity": f"sensor.battery_{i}_power", "name": "Power"},
-                {"entity": f"sensor.battery_{i}_temp_max", "name": "Temp (max)"},
+                {"entity": f"sensor.battery_{i}_temp_1", "name": "Temp 1"},
+                {"entity": f"sensor.battery_{i}_temp_2", "name": "Temp 2"},
+                {"entity": f"sensor.battery_{i}_temp_3", "name": "Temp 3"},
                 {"entity": f"sensor.battery_{i}_cell_min", "name": "Cell min"},
                 {"entity": f"sensor.battery_{i}_cell_max", "name": "Cell max"},
                 {"entity": f"sensor.battery_{i}_cell_delta", "name": "Cell delta"},
@@ -46,6 +48,29 @@ def battery_card(i):
     }
 
 
+def temps_table():
+    """All three temperature probes of every pack in one table (a Markdown card with a
+    template, so it needs no custom cards). Max matters in summer, the coldest probe in
+    winter: LiFePO4 must not be charged below 0 °C / 32 °F, and the BMS and the emulator
+    both stop charging there. The marker shows when a probe is within 4 °F / 2 °C of it."""
+    rows = "".join(
+        "{% set t = [" + ", ".join(f"states('sensor.battery_{i}_temp_{k}')" for k in (1, 2, 3)) + "] %}"
+        "{% set n = t | select('is_number') | map('float') | list %}"
+        f"| **{i}** "
+        "{% for v in t %}| {{ (v | float | round(1)) if is_number(v) else '–' }} {% endfor %}"
+        "| {% if n %}**{{ n | min | round(1) }}**{{ ' ❄️' if (n | min) <= near else '' }}{% else %}–{% endif %} |\n"
+        for i in range(1, NUM + 1))
+    content = (
+        "{% set unit = state_attr('sensor.battery_1_temp_1', 'unit_of_measurement') or '°C' %}"
+        "{% set near = 36 if 'F' in unit else 2 %}"
+        "| Battery | Temp 1 | Temp 2 | Temp 3 | Coldest |\n"
+        "|:-:|:-:|:-:|:-:|:-:|\n"
+        + rows +
+        "\nIn {{ unit }}. No charging below {{ '32 °F' if 'F' in unit else '0 °C' }}; "
+        "❄️ = a probe within {{ '4 °F' if 'F' in unit else '2 °C' }} of that.")
+    return {"type": "markdown", "title": "Temperatures — all three probes", "content": content}
+
+
 def build_config():
     overview = {"type": "vertical-stack", "cards": [
         {"type": "glance", "title": "Cell delta (mV) — imbalance watch", "show_state": True,
@@ -53,6 +78,11 @@ def build_config():
                       for i in range(1, NUM + 1)]},
         {"type": "glance", "title": "State of charge",
          "entities": [{"entity": f"sensor.battery_{i}_soc", "name": f"Batt {i}"}
+                      for i in range(1, NUM + 1)]},
+        temps_table(),
+        {"type": "history-graph", "title": "Coldest probe per battery (48h)",
+         "hours_to_show": 48,
+         "entities": [{"entity": f"sensor.battery_{i}_temp_min", "name": f"Batt {i}"}
                       for i in range(1, NUM + 1)]},
         {"type": "glance", "title": "Max temperature",
          "entities": [{"entity": f"sensor.battery_{i}_temp_max", "name": f"Batt {i}"}
