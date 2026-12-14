@@ -62,6 +62,7 @@ loop buys you — see [docs/CLOSED-LOOP.md](docs/CLOSED-LOOP.md).*
 For each battery, published to MQTT and auto-created in Home Assistant as a device:
 - **Pack:** voltage, current, power, SOC, remaining/nominal capacity, cycle count
 - **Temps:** up to 3 sensors + max/min
+- **Protection:** the BMS's active protection flags as text (`OK` when none)
 - **Cells:** every cell voltage (`cell_01`…`cell_NN`), plus min / max / average / **delta**
   (the imbalance number you actually care about), and which cell is highest/lowest
 - **Status:** protection text, a "Problem" binary, charge/discharge FET state, balancing
@@ -308,9 +309,15 @@ Two helper scripts build a ready-made dashboard and alert automations via the HA
    python3 homeassistant/ha_dashboard.py     # creates the "Batteries" dashboard (sidebar)
    python3 homeassistant/ha_automations.py   # creates 3 alert automations
    ```
-**Dashboard** "Batteries": an *Overview* view (cell-delta / SOC / temp glance for all
-packs — shown at the [top of this README](#bms--mqtt--home-assistant)) and a *Per
-battery* view (stats + a 24 h history graph of every cell):
+**Dashboard** "Batteries": an *Overview* view (cell-delta / SOC glance for all
+packs — shown at the [top of this README](#bms--mqtt--home-assistant) — plus a table
+of **all three temperature probes** of every pack with the coldest one marked, a
+48 h graph of each pack's coldest probe, and, when the closed-loop emulator runs,
+a "Battery bank" card with what the inverter is being told: reported SOC, full
+gate, recalibration, limits) and a *Per battery* view (stats, the three probes, and
+a 24 h history graph of every cell). Max temperature matters in summer; in winter
+watch the coldest probe — LiFePO4 must not be charged below 0 °C / 32 °F, and both
+the BMS and the emulator stop charging there:
 
 ![Per-battery view: pack stats and a 24 h history graph of every cell](images/HA_BMS_Detail.png)
 

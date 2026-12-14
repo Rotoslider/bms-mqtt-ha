@@ -18,6 +18,9 @@ SAFETY:
     temperature across all packs. Review the thresholds in config.json["emulator"].
   * Optional SOC recalibration (recal_enable) periodically raises CVL so every
     pack's coulomb counter re-zeros at true full — see docs/CLOSED-LOOP.md §11.
+  * A full gate (full_gate_enable, on by default) reports 100 % only once the
+    bank has proven it is full (at voltage, current tapered), not when the
+    coulomb counters say so — the inverter stops charging at a reported 100.
   * An un-latch guard (unlatch_enable, on by default) caps the reported SOC
     when the bank voltage says "not full", so an inverter that latched
     "battery full" on SOC re-enters charging — it can only lower the report,
@@ -340,13 +343,96 @@ class UnlatchGuard:
         return "CAP %d%%" % self.report_soc if self.active else "idle"
 
 
-def apply_soc_caps(va, cvl_over, recal, unlatch):
-    """Apply the reported-SOC ceilings from the un-latch guard and/or an
-    active recal hold. Returns va (a capped copy when a ceiling applies)."""
+# ---------------------------------------------------------------------------
+# Full gate: 100 % is reported when the bank has PROVEN it is full, not when
+# the coulomb counters say so.
+# ---------------------------------------------------------------------------
+class FullGate:
+    """The inverter stops charging the moment the reported SOC reads 100. The
+    Ah-aggregate can reach 100 well before the bank is at the top: observed
+    Dec 11-13 2026, every charge ended near 54.2 V (3.39 V/cell) with hours of
+    sun left, because the counters read 96-100 % there. The bank then never
+    reached CVL, the packs' balancers never engaged, and the recalibration
+    hold (which needs `recal_entry_volts`) could not start for seven weeks.
+
+    So the report is held at `full_hold_soc` (99) until the bank shows the
+    physical signs of full: voltage at/above `full_volts` (default CVL - 0.2 V)
+    with the charge current tapered to `full_tail_amps` or less (default 2 % of
+    the bank's nominal Ah), for `full_hold_seconds` — or every pack's BMS has
+    opened its charge FET. From then on the report is 100: the bank IS full,
+    whatever the counters read (a counter that reads low at true full is the
+    recalibration hold's job, and its ceiling still wins while it runs).
+    The "full" state ends once the bank has clearly been discharged again
+    (voltage below `full_release_volts`, default the un-latch guard's engage
+    voltage), after which the honest counter aggregate is reported, capped at
+    `full_hold_soc` until the next proven full. State is in-memory only: after
+    a restart the worst case is that a full bank is topped up once more."""
+
+    def __init__(self, e):
+        self.enabled = bool(e.get("full_gate_enable", True))
+        self.hold_soc = int(e.get("full_hold_soc", 99))
+        self.full_volts = float(e.get("full_volts", float(e.get("cvl_volts", 55.2)) - 0.2))
+        self.tail_amps = e.get("full_tail_amps")          # None -> 2 % of nominal Ah
+        self.hold_seconds = float(e.get("full_hold_seconds", 180))
+        self.release_volts = float(e.get("full_release_volts", e.get("unlatch_volts", 53.2)))
+        self.full = False
+        self.at_top_since = None                          # monotonic
+
+    def _tail(self, va):
+        if self.tail_amps is not None:
+            return float(self.tail_amps)
+        return max(2.0, 0.02 * float(va.get("nominal_ah") or 0))
+
+    def evaluate(self, va):
+        """Returns ("cap", n) while not yet full, ("floor", 100) while full,
+        or None when disabled."""
+        if not self.enabled:
+            return None
+        v = va["voltage"]
+        if self.full:
+            if v < self.release_volts:
+                LOG.warning("FULL GATE: bank back in use (%.2f V < %.2f V) -> "
+                            "counters reported again, capped at %d%% until full",
+                            v, self.release_volts, self.hold_soc)
+                self.full = False
+                self.at_top_since = None
+            else:
+                return ("floor", 100)
+        at_top = va.get("charge_blocked") or \
+            (v >= self.full_volts and va["current"] <= self._tail(va))
+        if not at_top:
+            self.at_top_since = None
+        else:
+            now = time.monotonic()
+            if self.at_top_since is None:
+                self.at_top_since = now
+            if va.get("charge_blocked") or now - self.at_top_since >= self.hold_seconds:
+                self.full = True
+                LOG.warning("FULL GATE: bank is full (%.2f V, %.1f A, counters %d%%) "
+                            "-> reporting 100%%", v, va["current"], va["soc"])
+                return ("floor", 100)
+        return ("cap", self.hold_soc)
+
+    def status(self):
+        if not self.enabled:
+            return "off"
+        return "FULL" if self.full else "filling (cap %d%%)" % self.hold_soc
+
+
+def apply_soc_caps(va, cvl_over, recal, unlatch, full=None):
+    """Apply the full gate, then the reported-SOC ceilings from the un-latch
+    guard and/or an active recal hold (a ceiling always wins over the full
+    gate's 100). Returns va (a copy when the report differs from the counters)."""
+    soc = va["soc"]
+    gate = full.evaluate(va) if full is not None else None
+    if gate is not None:
+        soc = max(soc, gate[1]) if gate[0] == "floor" else min(soc, gate[1])
     cap = unlatch.evaluate(va)
     if cvl_over is not None:
         cap = recal.report_soc if cap is None else min(cap, recal.report_soc)
-    return va if cap is None else dict(va, soc=min(va["soc"], cap))
+    if cap is not None:
+        soc = min(soc, cap)
+    return va if soc == va["soc"] else dict(va, soc=soc)
 
 
 # ---------------------------------------------------------------------------
@@ -487,6 +573,7 @@ def run(cfg):
     agg = Aggregator(e)
     recal = RecalController(e)
     unlatch = UnlatchGuard(e)
+    full = FullGate(e)
 
     # MQTT: subscribe to per-pack state
     base = cfg["mqtt"]["base_topic"]
@@ -496,6 +583,7 @@ def run(cfg):
 
     def on_connect(c, u, f, rc):
         c.subscribe(f"{base}/+/state")
+        publish_status_discovery(c, cfg)
         LOG.info("MQTT connected (rc=%s), subscribed %s/+/state", rc, base)
 
     def on_message(c, u, msg):
@@ -529,7 +617,7 @@ def run(cfg):
                 elif buf:
                     buf.append(byte)
                     if byte == EOI:
-                        handle_frame(bytes(buf), ser, agg, e, listen_only, recal, unlatch)
+                        handle_frame(bytes(buf), ser, agg, e, listen_only, recal, unlatch, full)
                         buf.clear()
         # periodic state summary
         now = time.monotonic()
@@ -538,18 +626,19 @@ def run(cfg):
             va = agg.virtual()
             if va:
                 cvl_over = recal.evaluate(va)
-                va_rep = apply_soc_caps(va, cvl_over, recal, unlatch)
+                va_rep = apply_soc_caps(va, cvl_over, recal, unlatch, full)
                 lim = compute_limits(va_rep, e, cvl_over)
                 LOG.info("virtual: %.2fV %.1fA SOC%d%%->rep%d (max%d mean%d min%d) "
                          "cell %d-%dmV t%.0f-%.0fC | CVL %.1f CCL %.0f DCL %.0f "
-                         "chg=%d dis=%d (packs=%d chgcap=%d) recal=%s unlatch=%s",
+                         "chg=%d dis=%d (packs=%d chgcap=%d) recal=%s unlatch=%s full=%s",
                          va["voltage"], va["current"], va["soc"], va_rep["soc"],
                          va["soc_max"], va["soc_mean"], va["soc_min"],
                          va["cell_min_mv"], va["cell_max_mv"],
                          va["temp_min"], va["temp_max"], lim["cvl_v"],
                          lim["ccl_a"], lim["dcl_a"], lim["charge_enable"],
                          lim["discharge_enable"], va["n_fresh"],
-                         va["n_charge_capable"], recal.status(), unlatch.status())
+                         va["n_charge_capable"], recal.status(), unlatch.status(),
+                         full.status())
                 # NOTE: topic must NOT match the {base}/+/state subscription above,
                 # or the emulator ingests its own summary as a phantom pack.
                 cli.publish(f"{base}/emulator/status", json.dumps({
@@ -561,20 +650,78 @@ def run(cfg):
                     "n_fresh": va["n_fresh"],
                     "n_charge_capable": va["n_charge_capable"],
                     "recal": recal.status(), "unlatch": unlatch.status(),
+                    "full": full.status(),
+                    "temp_min": va["temp_min"], "temp_max": va["temp_max"],
+                    "charge_enable": "ON" if lim["charge_enable"] else "OFF",
+                    "discharge_enable": "ON" if lim["discharge_enable"] else "OFF",
                 }), retain=True)
             else:
                 LOG.warning("virtual: NO FRESH DATA -> would fail-safe (not respond)")
 
 
-def handle_frame(frame, ser, agg, e, listen_only, recal, unlatch):
+def publish_status_discovery(client, cfg):
+    """Home Assistant discovery for the emulator's own status topic, so what the
+    inverter is being told (reported SOC, limits, recal / guard / full state)
+    shows up as one "Battery Bank" device next to the packs."""
+    base = cfg["mqtt"]["base_topic"]
+    disc = cfg["mqtt"].get("discovery_prefix", "homeassistant")
+    device = {"identifiers": ["vatrer_bank"], "name": "Battery Bank",
+              "manufacturer": "bms-mqtt-ha", "model": "Closed-loop emulator"}
+    S = "measurement"
+    defs = [
+        ("sensor", "soc_reported", "SOC reported to inverter", "%", "battery", S, {}),
+        ("sensor", "soc", "SOC from counters", "%", "battery", S, {}),
+        ("sensor", "soc_min", "Lowest pack SOC", "%", "battery", S, {}),
+        ("sensor", "soc_max", "Highest pack SOC", "%", "battery", S, {}),
+        ("sensor", "voltage", "Voltage", "V", "voltage", S, {"suggested_display_precision": 2}),
+        ("sensor", "current", "Current", "A", "current", S, {}),
+        ("sensor", "cvl_v", "Charge voltage limit", "V", "voltage", S, {}),
+        ("sensor", "ccl_a", "Charge current limit", "A", "current", S, {}),
+        ("sensor", "dcl_a", "Discharge current limit", "A", "current", S, {}),
+        ("sensor", "temp_min", "Coldest probe", "°C", "temperature", S, {}),
+        ("sensor", "temp_max", "Warmest probe", "°C", "temperature", S, {}),
+        ("sensor", "n_fresh", "Packs reporting", None, None, S, {"icon": "mdi:battery-check"}),
+        ("sensor", "full", "Full gate", None, None, None, {"icon": "mdi:battery-arrow-up"}),
+        ("sensor", "recal", "Recalibration", None, None, None, {"icon": "mdi:battery-sync"}),
+        ("sensor", "unlatch", "Un-latch guard", None, None, None, {"icon": "mdi:lock-open-variant"}),
+        ("binary_sensor", "charge_enable", "Charging allowed", None, None, None, {"icon": "mdi:battery-plus"}),
+        ("binary_sensor", "discharge_enable", "Discharging allowed", None, None, None, {"icon": "mdi:battery-minus"}),
+    ]
+    for component, key, name, unit, dclass, sclass, extra in defs:
+        payload = {
+            "name": name,
+            "unique_id": f"vatrer_bank_{key}",
+            "default_entity_id": f"{component}.battery_bank_{key}",
+            "state_topic": f"{base}/emulator/status",
+            "value_template": f"{{{{ value_json.{key} }}}}",
+            "device": device,
+        }
+        if component == "binary_sensor":
+            payload["payload_on"] = "ON"
+            payload["payload_off"] = "OFF"
+        if unit:
+            payload["unit_of_measurement"] = unit
+        if dclass:
+            payload["device_class"] = dclass
+        if sclass:
+            payload["state_class"] = sclass
+        payload.update(extra)
+        client.publish(f"{disc}/{component}/vatrer_bank/{key}/config",
+                       json.dumps(payload), qos=1, retain=True)
+
+
+def handle_frame(frame, ser, agg, e, listen_only, recal, unlatch, full=None):
     d = decode_frame(frame)
     cid2 = d.get("cid2", "??")
-    LOG.info("RX %s cid2=%s valid=%s", d["raw"].strip(), cid2, d.get("valid"))
+    # Per-poll lines are DEBUG: the inverter polls every ~1.6 s, and at INFO that
+    # was ~160,000 journal lines a day on the Pi's SD card. The 30 s "virtual:"
+    # summary stays at INFO. Run with --verbose (or "log_level": "DEBUG") to see them.
+    LOG.debug("RX %s cid2=%s valid=%s", d["raw"].strip(), cid2, d.get("valid"))
     if not d.get("valid"):
         LOG.warning("  bad checksum -> ignoring")
         return
     if cid2 not in ("61", "62", "63"):
-        LOG.info("  cid2 %s not handled -> ignoring", cid2)
+        LOG.debug("  cid2 %s not handled -> ignoring", cid2)
         return
 
     va = agg.virtual()
@@ -582,7 +729,7 @@ def handle_frame(frame, ser, agg, e, listen_only, recal, unlatch):
         LOG.warning("  no fresh battery data -> NOT responding (fail-safe)")
         return
     cvl_over = recal.evaluate(va)
-    va = apply_soc_caps(va, cvl_over, recal, unlatch)
+    va = apply_soc_caps(va, cvl_over, recal, unlatch, full)
     lim = compute_limits(va, e, cvl_over)
     if cid2 == "61":
         resp = build_response(info_61(va))
@@ -590,14 +737,14 @@ def handle_frame(frame, ser, agg, e, listen_only, recal, unlatch):
         resp = build_response(info_62(va, e))
     else:
         resp = build_response(info_63(lim))
-        LOG.info("  -> CID63 CVL=%.1fV CCL=%.0fA DCL=%.0fA chg=%d dis=%d force=%d",
+        LOG.debug("  -> CID63 CVL=%.1fV CCL=%.0fA DCL=%.0fA chg=%d dis=%d force=%d",
                  lim["cvl_v"], lim["ccl_a"], lim["dcl_a"], lim["charge_enable"],
                  lim["discharge_enable"], lim["force_charge"])
     if listen_only:
         LOG.info("  WOULD SEND: %s", resp.decode("ascii", "replace").strip())
     else:
         ser.write(resp)
-        LOG.info("  TX %s", resp.decode("ascii", "replace").strip())
+        LOG.debug("  TX %s", resp.decode("ascii", "replace").strip())
 
 
 # ---------------------------------------------------------------------------
@@ -734,14 +881,52 @@ def selftest():
         "force bit must clear once the hold ends"
     print("full-charge-request self-test: PASS (bits set during hold, clear otherwise)")
 
+    # 6) Full gate: 99 until the bank proves it is full, then 100 until it is used.
+    ef = dict(e, cvl_volts=55.2, unlatch_volts=53.2, full_hold_seconds=180)
+    for k in ("full_volts", "full_tail_amps", "full_release_volts", "full_hold_soc"):
+        ef.pop(k, None)
+    fg = FullGate(ef)
+    off = UnlatchGuard(dict(e, unlatch_enable=False))
+    rcx = RecalController(dict(e, recal_enable=False))
+    bank = {"voltage": 54.2, "current": 38.0, "soc": 100, "nominal_ah": 800.0, "charge_blocked": False}
+    # the Dec 13 2026 case: counters read 100 at 54.2 V while 38 A is still going in
+    assert apply_soc_caps(bank, None, rcx, off, fg)["soc"] == 99, "100 by counters is not full"
+    assert apply_soc_caps(dict(bank, soc=93), None, rcx, off, fg)["soc"] == 93, "the cap never raises"
+    top = dict(bank, voltage=55.1, current=40.0)
+    assert apply_soc_caps(top, None, rcx, off, fg)["soc"] == 99, "at voltage but current not tapered"
+    tail = dict(bank, voltage=55.15, current=12.0, soc=97)
+    assert apply_soc_caps(tail, None, rcx, off, fg)["soc"] == 97 and not fg.full, "must hold for full_hold_seconds"
+    fg.at_top_since -= 181
+    assert apply_soc_caps(tail, None, rcx, off, fg)["soc"] == 100 and fg.full, "proven full -> 100"
+    assert apply_soc_caps(dict(tail, voltage=53.6, current=0.0), None, rcx, off, fg)["soc"] == 100, \
+        "resting after the charge is still full"
+    assert apply_soc_caps(tail, 56.8, RecalController(dict(e, recal_report_soc=90)), off, fg)["soc"] == 90, \
+        "a recal hold's ceiling wins over the full gate"
+    assert apply_soc_caps(dict(tail, voltage=53.1, current=-9.0, soc=96), None, rcx, off, fg)["soc"] == 96 \
+        and not fg.full, "in use again -> counters, and the gate re-arms"
+    fg2 = FullGate(ef)
+    assert apply_soc_caps(dict(bank, charge_blocked=True), None, rcx, off, fg2)["soc"] == 100, \
+        "every charge FET open = full at once"
+    fg3 = FullGate(ef)
+    apply_soc_caps(tail, None, rcx, off, fg3)
+    apply_soc_caps(dict(tail, voltage=54.6), None, rcx, off, fg3)      # a cloud: left the top
+    assert fg3.at_top_since is None, "leaving the top restarts the hold timer"
+    assert apply_soc_caps(bank, None, rcx, off, FullGate(dict(ef, full_gate_enable=False)))["soc"] == 100, \
+        "disabled -> counters as they are"
+    assert apply_soc_caps(bank, None, rcx, off)["soc"] == 100, "no gate passed -> unchanged"
+    print("full-gate self-test: PASS (cap/hold/full/rest/recal-wins/release/FET/disabled)")
+
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         stream=sys.stdout)
     ap = argparse.ArgumentParser()
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--verbose", action="store_true", help="log every inverter poll and reply")
     args = ap.parse_args()
     cfg = json.load(open(CONFIG_PATH))
+    level = "DEBUG" if args.verbose else str(cfg.get("emulator", {}).get("log_level", "INFO")).upper()
+    LOG.setLevel(getattr(logging, level, logging.INFO))
     if args.selftest:
         selftest()
     else:

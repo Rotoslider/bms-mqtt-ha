@@ -124,6 +124,8 @@ The `emulator` block in `config.json` (see `config.example.json`):
 | `discharge_temp_min_c` / `_max_c` | temperature window discharging is allowed in |
 | `force_charge_soc` | SOC under which to request a charge regardless |
 | `recal_enable` | turn on periodic SOC recalibration (see §11; default **off**) |
+| `full_gate_enable` / `full_hold_soc` | report at most `full_hold_soc` (99) until the bank has proven it is full, then 100 (see §11; default **on**) |
+| `log_level` | `INFO` (default: a summary line every 30 s) or `DEBUG` (every inverter poll and reply) |
 | `recal_cvl_volts` | elevated CVL held during a recalibration (3.55 V/cell) |
 | `recal_trigger_soc` | start once any pack's SOC has drifted to/below this |
 | `recal_done_soc` | stop once **every** pack reports at least this |
@@ -250,6 +252,23 @@ the emulator:
   delivered ~9 % of its Ah). Max, mean and min are still logged and published
   on `<base>/emulator/status` — a wide min-vs-max gap is your "recalibration
   overdue" signal.
+- **Full gate** (`full_gate_enable`, on by default). The inverter stops
+  charging the moment the reported SOC reads 100 — and the counters can read
+  100 long before the bank is at the top. Observed on the tested system in
+  December: every charge ended near 54.2 V (3.39 V/cell) with hours of sun
+  left, because the counter aggregate reached 100 there. The bank never got to
+  CVL, the packs' balancers never engaged, and the recalibration hold below
+  (which needs `recal_entry_volts`) could not start for seven weeks. So the
+  report is held at `full_hold_soc` (99) until the bank shows the physical
+  signs of full: voltage at/above `full_volts` (default `cvl_volts` − 0.2 V)
+  with the charge current tapered to `full_tail_amps` (default 2 % of the
+  bank's nominal Ah) for `full_hold_seconds` (180), or every pack's charge FET
+  open. From then on 100 is reported — the bank *is* full, whatever the
+  counters read — until the voltage falls below `full_release_volts` (default
+  `unlatch_volts`), i.e. the bank is in use again. A recal hold's or the
+  un-latch guard's ceiling always wins over the gate's 100. On a day too short
+  to fill the bank the report simply tops out at 99.
+
 - **Un-latch guard** (`unlatch_enable`, on by default). An inverter that has
   latched "battery full" (it saw SOC 100) may gate recharging on the
   *reported SOC alone* — the tested SRNE ignores even its own

@@ -112,7 +112,9 @@ PROT_BITS = [
 
 def decode_protection(bits: int) -> str:
     if not bits:
-        return "None"
+        # Not the string "None": Home Assistant reads that MQTT payload as "no value"
+        # and showed every healthy pack's Protection as "unknown".
+        return "OK"
     flags = [name for i, name in enumerate(PROT_BITS) if bits & (1 << i)]
     return ", ".join(flags) if flags else f"0x{bits:04X}"
 

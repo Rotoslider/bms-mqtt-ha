@@ -72,7 +72,24 @@ def temps_table():
 
 
 def build_config():
+    # What the closed-loop emulator is telling the inverter (pylon_emulator.py publishes
+    # these as the "Battery Bank" device). Harmless if the emulator isn't running: the
+    # rows just show as unavailable — delete the card if you only use monitoring.
+    bank = {"type": "entities", "title": "Battery bank — what the inverter is told", "entities": [
+        {"entity": "sensor.battery_bank_soc_reported", "name": "SOC reported to inverter"},
+        {"entity": "sensor.battery_bank_soc", "name": "SOC from the packs' counters"},
+        {"entity": "sensor.battery_bank_full", "name": "Full gate"},
+        {"entity": "sensor.battery_bank_recal", "name": "Recalibration"},
+        {"entity": "sensor.battery_bank_unlatch", "name": "Un-latch guard"},
+        {"entity": "sensor.battery_bank_voltage", "name": "Bank voltage"},
+        {"entity": "sensor.battery_bank_current", "name": "Bank current"},
+        {"entity": "sensor.battery_bank_cvl_v", "name": "Charge voltage limit"},
+        {"entity": "sensor.battery_bank_ccl_a", "name": "Charge current limit"},
+        {"entity": "binary_sensor.battery_bank_charge_enable", "name": "Charging allowed"},
+        {"entity": "sensor.battery_bank_temp_min", "name": "Coldest probe (all packs)"},
+    ]}
     overview = {"type": "vertical-stack", "cards": [
+        bank,
         {"type": "glance", "title": "Cell delta (mV) — imbalance watch", "show_state": True,
          "entities": [{"entity": f"sensor.battery_{i}_cell_delta", "name": f"Batt {i}"}
                       for i in range(1, NUM + 1)]},
