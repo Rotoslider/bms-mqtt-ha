@@ -433,6 +433,28 @@ How it fits together:
   battery's datasheet, use the built-in `listen_only` dry-run, and go live when a brief
   power blip is acceptable.
 
+#### What the inverter is told about state of charge
+The packs' own SOC counters drift and reach "100 %" early, and an inverter stops
+charging the moment it is told 100. So the emulator does not pass the counters
+straight through. Three rules shape the number the inverter sees (all visible on the
+"Battery bank" dashboard card and in the 30-second log line as
+`SOC<counters>->rep<reported>`):
+
+| Rule | When | What the inverter is told | Why |
+|---|---|---|---|
+| **Full gate** | charging, bank not yet proven full | the counters, but never more than **99 %** | keeps the inverter charging past the point where the counters claim 100 |
+| | bank at `cvl_volts` − 0.2 V (55.0 V here) with charge current tapered below 2 % of the bank's Ah (≈16 A on 800 Ah) for 3 minutes | **100 %** ("FULL") | the bank really is full |
+| | voltage falls below `unlatch_volts` (53.2 V) | back to the counters, capped at 99 % | the bank is in use again; the next charge can start |
+| **Un-latch guard** | voltage below `unlatch_volts` while the counters still read high | at most **90 %** until the voltage recovers past 54.2 V | an inverter that saw "full" will not recharge while the SOC reads high |
+| **Recalibration hold** | bank at 54.8 V and a pack's counter reads 97 % or less | 90 %, and the charge target is raised to 56.8 V until every pack reads ≥ 99 % (3 h limit, stops if a cell reaches 3.58 V) | makes each BMS reset its drifted counter |
+
+Seen on the tested system (Dec 2026): counters reached 100 % at 54.2 V with 25 A still
+flowing; the report stayed at 99 %, charging continued, and "FULL" was declared at
+55.04 V / 6.3 A. In mid-winter the sun alone often does not get the bank to 55 V — the
+report then simply tops out at 99 % for the day, and neither "FULL" nor the
+recalibration hold happens until there is enough charge power. That is expected, not a
+fault. Every threshold is a setting; see the guide below.
+
 👉 **Full from-scratch guide: [docs/CLOSED-LOOP.md](docs/CLOSED-LOOP.md)**
 (hardware, udev, dry-run, cutover, revert, safety, tuning). Plain-English version:
 [docs/closed-loop-explained.txt](docs/closed-loop-explained.txt).
